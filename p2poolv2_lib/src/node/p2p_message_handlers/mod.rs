@@ -32,6 +32,16 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, error};
 
+async fn record_new_share<C: Send + Sync>(
+    peer: libp2p::PeerId,
+    swarm_tx: mpsc::Sender<SwarmSend<C>>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    swarm_tx
+        .send(SwarmSend::NewShare(peer))
+        .await
+        .map_err(|send_error| format!("Failed to record new share activity: {send_error}").into())
+}
+
 /// Most headers a `ShareHeaders` response carries (before completing the
 /// last height).
 ///
@@ -124,7 +134,7 @@ pub async fn handle_request<C: Send + Sync, T: TimeProvider + Send + Sync>(
                 return Err(format!("Failed to send ShareBlock ack: {err}").into());
             }
             let parent_hash = share_block.header.prev_share_blockhash;
-            handle_share_block(
+            let is_new_share = handle_share_block(
                 share_block,
                 ctx.peer,
                 &ctx.chain_store_handle,
@@ -134,6 +144,9 @@ pub async fn handle_request<C: Send + Sync, T: TimeProvider + Send + Sync>(
                 ctx.share_validator.as_ref(),
             )
             .await?;
+            if is_new_share {
+                record_new_share(ctx.peer, ctx.swarm_tx.clone()).await?;
+            }
             request_headers_for_missing_blocks(
                 &[parent_hash],
                 ctx.peer,
@@ -187,20 +200,26 @@ pub async fn handle_response<C: Send + Sync>(
             error!("Error handling received share headers: {}", e);
             e
         }),
-        Message::ShareBlock(share_block) => handle_share_block(
-            share_block,
-            peer,
-            &chain_store_handle,
-            validation_tx,
-            &block_receiver_handle,
-            &block_fetcher_handle,
-            share_validator.as_ref(),
-        )
-        .await
-        .map_err(|e| {
-            error!("Failed to add share from response: {}", e);
-            format!("Failed to add share from response: {e}").into()
-        }),
+        Message::ShareBlock(share_block) => {
+            let is_new_share = handle_share_block(
+                share_block,
+                peer,
+                &chain_store_handle,
+                validation_tx,
+                &block_receiver_handle,
+                &block_fetcher_handle,
+                share_validator.as_ref(),
+            )
+            .await
+            .map_err(|e| -> Box<dyn Error + Send + Sync> {
+                error!("Failed to add share from response: {}", e);
+                format!("Failed to add share from response: {e}").into()
+            })?;
+            if is_new_share {
+                record_new_share(peer, swarm_tx).await?;
+            }
+            Ok(())
+        }
         Message::NotFound(get_data) => {
             debug!("Received not found response from peer: {}", peer);
             match get_data {
@@ -255,9 +274,20 @@ mod tests {
     use mockall::predicate::*;
     use std::sync::Arc;
     use std::time::SystemTime;
-    use tokio::sync::mpsc;
-    use tokio::sync::oneshot;
+    use tokio::sync::{mpsc, oneshot};
 
+    #[tokio::test]
+    async fn test_record_new_share_sends_actor_event() {
+        let peer_id = libp2p::PeerId::random();
+        let (swarm_tx, mut swarm_rx) = mpsc::channel::<SwarmSend<u32>>(1);
+
+        record_new_share(peer_id, swarm_tx).await.unwrap();
+
+        assert!(matches!(
+            swarm_rx.recv().await,
+            Some(SwarmSend::NewShare(received_peer)) if received_peer == peer_id
+        ));
+    }
     /// Create test block fetcher, validation, and block receiver handles for handle_response tests.
     fn test_handles() -> (BlockFetcherHandle, ValidationSender, BlockReceiverHandle) {
         let (block_fetcher_tx, _) = create_block_fetcher_channel();

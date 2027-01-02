@@ -45,6 +45,7 @@ pub struct PeerInfo {
     pub direction: ConnectionDirection,
     latest_round_trip_time: Option<Duration>,
     smoothed_round_trip_time: Option<Duration>,
+    pub(crate) last_new_share_at: Option<Instant>,
 }
 
 /// Metadata for an individual connection to a peer.
@@ -216,18 +217,19 @@ impl ConnectionTracker {
             self.dial_peer_ids.insert(address.clone(), peer_id);
         }
 
+        let connected_at = Instant::now();
         let peer_info = PeerInfo {
             address: address.clone(),
             ip,
-            connected_at: Instant::now(),
+            connected_at,
             direction: direction.clone(),
             latest_round_trip_time: None,
             smoothed_round_trip_time: None,
+            last_new_share_at: None,
         };
         self.connected_peers
             .entry(peer_id)
             .or_insert_with(|| peer_info.clone());
-        let connected_at = Instant::now();
         self.connections.insert(
             connection_id,
             ConnectionInfo {
@@ -274,6 +276,24 @@ impl ConnectionTracker {
                     .unwrap_or(round_trip_time),
             );
         }
+    }
+
+    /// Record when a peer most recently supplied a newly admitted share.
+    pub(crate) fn record_new_share(&mut self, peer_id: &PeerId, observed_at: Instant) {
+        if let Some(peer_info) = self.connected_peers.get_mut(peer_id) {
+            peer_info.last_new_share_at = Some(observed_at);
+        }
+    }
+
+    /// Age of one currently tracked connection.
+    pub(crate) fn connection_age(
+        &self,
+        connection_id: ConnectionId,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.connections
+            .get(&connection_id)
+            .map(|connection| now.duration_since(connection.connected_at))
     }
 
     /// Dial addresses whose peer is currently connected, in either direction.
@@ -792,6 +812,48 @@ mod tests {
         assert_eq!(
             peer_infos[0].smoothed_round_trip_time_milliseconds,
             Some(40)
+        );
+    }
+
+    #[test]
+    fn test_new_share_activity_is_recorded_for_connected_peer() {
+        let mut tracker = ConnectionTracker::new(BlockedIps::default());
+        let peer_id = PeerId::random();
+        tracker.handle_established(
+            ConnectionId::new_unchecked(713),
+            peer_id,
+            &make_dialer_endpoint("/ip4/1.2.3.4/tcp/46884"),
+        );
+        let observed_at = Instant::now();
+
+        tracker.record_new_share(&peer_id, observed_at);
+
+        assert_eq!(
+            tracker.connected_peers[&peer_id].last_new_share_at,
+            Some(observed_at)
+        );
+    }
+
+    #[test]
+    fn test_connection_age_uses_individual_connection_time() {
+        let mut tracker = ConnectionTracker::new(BlockedIps::default());
+        let peer_id = PeerId::random();
+        let connection_id = ConnectionId::new_unchecked(714);
+        tracker.handle_established(
+            connection_id,
+            peer_id,
+            &make_dialer_endpoint("/ip4/1.2.3.4/tcp/46884"),
+        );
+        let connected_at = tracker.connections[&connection_id].connected_at;
+        let now = connected_at + Duration::from_secs(19);
+
+        assert_eq!(
+            tracker.connection_age(connection_id, now),
+            Some(Duration::from_secs(19))
+        );
+        assert_eq!(
+            tracker.connection_age(ConnectionId::new_unchecked(715), now),
+            None
         );
     }
 

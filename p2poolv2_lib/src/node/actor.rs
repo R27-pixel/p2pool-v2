@@ -661,6 +661,11 @@ impl NodeActor {
                     &mut self.node.swarm,
                 );
             }
+            SwarmSend::NewShare(peer_id) => {
+                self.node
+                    .connection_tracker
+                    .record_new_share(&peer_id, std::time::Instant::now());
+            }
             SwarmSend::Disconnect(peer_id) => {
                 if self.node.swarm.disconnect_peer_id(peer_id).is_err() {
                     error!("Error disconnecting peer {peer_id}");

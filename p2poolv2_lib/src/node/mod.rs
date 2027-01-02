@@ -92,6 +92,8 @@ pub enum SwarmSend<C> {
     /// peer_block_knowledge. The actor records each recipient so that
     /// subsequent broadcasts of the same block are suppressed.
     BroadcastBlock(ShareBlock),
+    /// Record a newly admitted share from a peer in the connection tracker.
+    NewShare(PeerId),
     Disconnect(PeerId),
     /// Dial an address once, without reconnect tracking. Used for
     /// addresses returned by DNS seeds.

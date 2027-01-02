@@ -57,7 +57,7 @@ pub enum BlockReceiverEvent {
     /// validation (validate_header_on_arrival) in handle_share_block.
     ShareBlockReceived {
         share_block: ShareBlock,
-        result_tx: oneshot::Sender<Result<(), Box<dyn Error + Send + Sync>>>,
+        result_tx: oneshot::Sender<Result<bool, Box<dyn Error + Send + Sync>>>,
     },
 }
 
@@ -136,9 +136,10 @@ impl BlockReceiver {
     /// When the set already holds `MAX_PENDING_BLOCKS` blocks, the block that
     /// has waited longest is evicted first; the new block's hash is appended
     /// to `pending_order`.
-    fn add_to_pending(&mut self, block_hash: BlockHash, share_block: ShareBlock) {
+    /// A later copy of an evicted hash can be admitted again.
+    fn add_to_pending(&mut self, block_hash: BlockHash, share_block: ShareBlock) -> bool {
         if self.pending.contains_key(&block_hash) {
-            return;
+            return false;
         }
 
         if self.pending.len() >= MAX_PENDING_BLOCKS
@@ -165,6 +166,7 @@ impl BlockReceiver {
         self.pending
             .insert(block_hash, PendingBlock { share_block });
         self.pending_order.push_back(block_hash);
+        true
     }
 
     /// Remove a block from the pending set and clean up its entries
@@ -309,7 +311,7 @@ impl BlockReceiver {
         &self,
         block_hash: &BlockHash,
         share_block: ShareBlock,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         match self
             .chain_store_handle
             .add_share_block_and_organise_header(share_block)
@@ -318,7 +320,7 @@ impl BlockReceiver {
             Ok(_) => {}
             Err(StoreError::BelowPruneHeight(_)) => {
                 debug!("Not storing block {block_hash}: below the prune target");
-                return Ok(());
+                return Ok(false);
             }
             Err(error) => {
                 error!("Failed to store and organise block {block_hash}: {error}");
@@ -336,7 +338,7 @@ impl BlockReceiver {
         }
 
         debug!("Committed and queued validation for block {block_hash}");
-        Ok(())
+        Ok(true)
     }
 
     /// Process an incoming share block.
@@ -356,8 +358,15 @@ impl BlockReceiver {
     async fn process_share_block(
         &mut self,
         share_block: ShareBlock,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let block_hash = share_block.block_hash();
+        if self.chain_store_handle.share_block_exists(&block_hash) {
+            debug!(
+                "Share block {block_hash} was stored before receiver admission, ignoring duplicate"
+            );
+            return Ok(false);
+        }
+        let was_pending = self.pending.contains_key(&block_hash);
 
         // Already-known fast path: only skip work for terminal states.
         // For HeaderValid / Candidate / Confirmed, the header may have
@@ -368,11 +377,11 @@ impl BlockReceiver {
             Ok(metadata) => match metadata.status {
                 Status::BlockValid => {
                     debug!("Block {block_hash} already BlockValid, ignoring");
-                    return Ok(());
+                    return Ok(false);
                 }
                 Status::Invalid => {
                     debug!("Block {block_hash} already marked Invalid, dropping");
-                    return Ok(());
+                    return Ok(false);
                 }
                 _ => metadata.expected_height,
             },
@@ -390,12 +399,11 @@ impl BlockReceiver {
         if known_height.is_some_and(|height| height < prune_height) {
             debug!("Dropping block {block_hash}: below prune height {prune_height}");
             self.remove_from_pending(&block_hash);
-            return Ok(());
+            return Ok(false);
         }
         if !self.ancestry_ready(&share_block, prune_height) {
             debug!("Block {block_hash} has unready ancestors, buffering");
-            self.add_to_pending(block_hash, share_block);
-            return Ok(());
+            return Ok(self.add_to_pending(block_hash, share_block));
         }
 
         self.remove_from_pending(&block_hash);
@@ -403,13 +411,15 @@ impl BlockReceiver {
         // Ancestry is ready: check ASERT and uncles, then persist this block.
         if let Err(error) = self.validate_before_store(&share_block) {
             warn!("Dropping block {block_hash}: {error}");
-            return Ok(());
+            return Ok(false);
         }
-        self.store_and_emit_validation(&block_hash, share_block)
+        let stored = self
+            .store_and_emit_validation(&block_hash, share_block)
             .await?;
 
         // Drive any pending descendants now unblocked by this commit.
-        self.drive_descendants(block_hash).await
+        self.drive_descendants(block_hash).await?;
+        Ok(!was_pending && stored)
     }
 
     /// Iteratively re-process pending descendants of `just_committed`,
@@ -730,9 +740,9 @@ mod tests {
             .build();
         let second_hash = second_block.block_hash();
 
-        receiver.add_to_pending(first_hash, first_block.clone());
-        receiver.add_to_pending(second_hash, second_block);
-        receiver.add_to_pending(first_hash, first_block);
+        assert!(receiver.add_to_pending(first_hash, first_block.clone()));
+        assert!(receiver.add_to_pending(second_hash, second_block));
+        assert!(!receiver.add_to_pending(first_hash, first_block));
 
         assert_eq!(receiver.pending_count(), 2);
         assert_eq!(receiver.pending_order.len(), 2);
@@ -1037,6 +1047,7 @@ mod tests {
         let parent_header_clone = parent_header.clone();
 
         let mut mock_store = ChainStoreHandle::default();
+        mock_store.expect_share_block_exists().returning(|_| false);
         mock_store
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(0)));
@@ -1121,11 +1132,130 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_run_counts_concurrent_duplicate_share_once() {
+        let parent_hash = BlockHash::from_byte_array([0x88; 32]);
+        let parent_header = TestShareBlockBuilder::new()
+            .nonce(0xe9695790)
+            .build()
+            .header;
+        let parent_header_clone = parent_header.clone();
+        let stored_block_count = Arc::new(AtomicUsize::new(0));
+        let stored_block_count_for_check = stored_block_count.clone();
+        let stored_block_count_for_store = stored_block_count.clone();
+
+        let mut mock_store = ChainStoreHandle::default();
+        mock_store
+            .expect_share_block_exists()
+            .times(2)
+            .returning(move |_| stored_block_count_for_check.load(Ordering::SeqCst) > 0);
+        mock_store
+            .expect_get_candidate_tip_height()
+            .times(2)
+            .returning(|| Ok(Some(0)));
+        mock_store
+            .expect_all_block_and_uncle_data_available()
+            .times(1)
+            .returning(|_, _| Ok(true));
+        mock_store
+            .expect_get_block_metadata()
+            .returning(move |hash| {
+                if hash == &parent_hash {
+                    Ok(BlockMetadata {
+                        expected_height: Some(0),
+                        chain_work: bitcoin::Work::from_be_bytes([0u8; 32]),
+                        status: Status::BlockValid,
+                        chain: ChainMembership::Confirmed,
+                    })
+                } else {
+                    Err(StoreError::NotFound("not found".to_string()))
+                }
+            });
+        mock_store
+            .expect_get_share_header()
+            .with(mockall::predicate::eq(parent_hash))
+            .returning(move |_| Ok(parent_header_clone.clone()));
+        mock_store
+            .expect_add_share_block_and_organise_header()
+            .times(1)
+            .returning(move |_| {
+                stored_block_count_for_store.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            });
+
+        let mut mock_validator = MockDefaultShareValidator::default();
+        mock_validator
+            .expect_validate_uncles()
+            .times(1)
+            .returning(|_, _| Ok(()));
+        let mut pool_difficulty = PoolDifficulty::default();
+        pool_difficulty
+            .expect_calculate_target_clamped()
+            .times(1)
+            .returning(|_, _| {
+                CompactTarget::from_consensus(crate::shares::share_block::MAX_POOL_TARGET)
+            });
+        mock_validator
+            .expect_pool_difficulty()
+            .times(1)
+            .return_const(pool_difficulty);
+
+        let (event_tx, event_rx) = create_block_receiver_channel();
+        let (block_fetcher_handle, _) = block_fetcher::create_block_fetcher_channel();
+        let (validation_tx, mut validation_rx) = validation_worker::create_validation_channel();
+        let receiver = BlockReceiver::new(
+            event_rx,
+            Arc::new(mock_validator),
+            mock_store,
+            block_fetcher_handle,
+            validation_tx,
+        );
+
+        let mut share_block = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent_hash.to_string())
+            .nonce(0xe9695791)
+            .build();
+        share_block.header.bits =
+            CompactTarget::from_consensus(crate::shares::share_block::MAX_POOL_TARGET);
+        let block_hash = share_block.block_hash();
+        let (first_result_tx, first_result_rx) = oneshot::channel();
+        let (second_result_tx, second_result_rx) = oneshot::channel();
+
+        event_tx
+            .send(BlockReceiverEvent::ShareBlockReceived {
+                share_block: share_block.clone(),
+                result_tx: first_result_tx,
+            })
+            .await
+            .unwrap();
+        event_tx
+            .send(BlockReceiverEvent::ShareBlockReceived {
+                share_block,
+                result_tx: second_result_tx,
+            })
+            .await
+            .unwrap();
+
+        let receiver_task = tokio::spawn(receiver.run());
+        assert!(first_result_rx.await.unwrap().unwrap());
+        assert!(!second_result_rx.await.unwrap().unwrap());
+        assert_eq!(stored_block_count.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            validation_rx.try_recv(),
+            Ok(ValidationEvent::ValidateBlockHash(hash)) if hash == block_hash
+        ));
+        assert!(validation_rx.try_recv().is_err());
+
+        drop(event_tx);
+        receiver_task.await.unwrap();
+    }
+
     /// A body for a block already known below the prune height is dropped
     /// without being stored: it is never needed and would be pruned again.
     #[tokio::test]
     async fn test_process_share_block_below_prune_height_is_dropped() {
         let mut mock_store = ChainStoreHandle::default();
+        mock_store.expect_share_block_exists().returning(|_| false);
         mock_store
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(PRUNE_DEPTH as u32 + 10)));
@@ -1177,6 +1307,7 @@ mod tests {
             .header;
 
         let mut mock_store = ChainStoreHandle::default();
+        mock_store.expect_share_block_exists().returning(|_| false);
         mock_store
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(0)));
@@ -1239,7 +1370,7 @@ mod tests {
 
         let result = receiver.process_share_block(child_block).await;
 
-        assert!(result.is_ok(), "Expected Ok, got: {}", result.unwrap_err());
+        assert!(!result.unwrap());
         assert!(validation_rx.try_recv().is_err());
     }
 
@@ -1248,6 +1379,7 @@ mod tests {
         let missing_parent_hash = BlockHash::from_byte_array([0x99; 32]);
 
         let mut mock_store = ChainStoreHandle::default();
+        mock_store.expect_share_block_exists().returning(|_| false);
         mock_store
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(0)));
@@ -1313,6 +1445,10 @@ mod tests {
 
         let mut mock_store = ChainStoreHandle::default();
         mock_store
+            .expect_share_block_exists()
+            .times(REPLAYS as usize)
+            .returning(|_| false);
+        mock_store
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(0)));
         mock_store
@@ -1367,6 +1503,7 @@ mod tests {
     #[tokio::test]
     async fn test_process_share_block_already_block_valid_is_noop() {
         let mut mock_store = ChainStoreHandle::default();
+        mock_store.expect_share_block_exists().returning(|_| false);
         mock_store.expect_get_block_metadata().returning(|_| {
             Ok(BlockMetadata {
                 expected_height: Some(0),
@@ -1412,6 +1549,7 @@ mod tests {
         let parent_header_clone = parent_header.clone();
 
         let mut mock_store = ChainStoreHandle::default();
+        mock_store.expect_share_block_exists().returning(|_| false);
         mock_store
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(0)));
@@ -1493,6 +1631,7 @@ mod tests {
         let parent_header_clone = parent_header.clone();
 
         let mut mock_store = ChainStoreHandle::default();
+        mock_store.expect_share_block_exists().returning(|_| false);
         mock_store
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(0)));
@@ -1566,6 +1705,7 @@ mod tests {
         let parent_header_clone = parent_header.clone();
 
         let mut mock_store = ChainStoreHandle::default();
+        mock_store.expect_share_block_exists().returning(|_| false);
         mock_store
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(0)));
@@ -1664,6 +1804,7 @@ mod tests {
         let child_hash = child_block.block_hash();
 
         let mut mock_store = ChainStoreHandle::default();
+        mock_store.expect_share_block_exists().returning(|_| false);
         mock_store
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(0)));
@@ -1805,6 +1946,7 @@ mod tests {
         let child_block_clone = child_block.clone();
 
         let mut mock_store = ChainStoreHandle::default();
+        mock_store.expect_share_block_exists().returning(|_| false);
         mock_store
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(0)));
@@ -1873,7 +2015,7 @@ mod tests {
 
         // First arrival: parent not ready, block is buffered
         let result = receiver.process_share_block(child_block).await;
-        assert!(result.is_ok());
+        assert!(result.unwrap());
         assert_eq!(receiver.pending_count(), 1);
 
         // Drain the BlockRequestCompleted from first arrival
@@ -1886,7 +2028,7 @@ mod tests {
         // Second arrival (via GetData response after headers synced parent).
         // Parent is now HeaderValid. Block should be processed, not dropped.
         let result = receiver.process_share_block(child_block_clone).await;
-        assert!(result.is_ok(), "Expected Ok, got: {}", result.unwrap_err());
+        assert!(!result.unwrap());
 
         // BlockRequestCompleted must be sent to clear the fetcher's in-flight state
         let fetcher_event = block_fetcher_rx.try_recv().unwrap();
@@ -1911,6 +2053,7 @@ mod tests {
         let missing_parent_hash = BlockHash::from_byte_array([0xbb; 32]);
 
         let mut mock_store = ChainStoreHandle::default();
+        mock_store.expect_share_block_exists().returning(|_| false);
         mock_store
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(0)));

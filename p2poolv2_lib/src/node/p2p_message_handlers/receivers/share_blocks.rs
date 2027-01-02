@@ -46,7 +46,7 @@ pub async fn handle_share_block(
     block_receiver_handle: &BlockReceiverHandle,
     block_fetcher_handle: &BlockFetcherHandle,
     share_validator: &(dyn ShareValidator + Send + Sync),
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
     debug!("Received ShareBlock: {:?}", share_block);
 
     let block_hash = share_block.block_hash();
@@ -72,7 +72,7 @@ pub async fn handle_share_block(
         } else {
             debug!("Share block {block_hash} already confirmed, skipping");
         }
-        return Ok(());
+        return Ok(false);
     }
 
     if let Err(gate_error) = validate_arrival_gates(&share_block, &block_hash, share_validator) {
@@ -260,7 +260,7 @@ mod tests {
             if let Some(BlockReceiverEvent::ShareBlockReceived { result_tx, .. }) =
                 block_receiver_rx.recv().await
             {
-                let _ = result_tx.send(Ok(()));
+                let _ = result_tx.send(Ok(true));
             }
         });
 
@@ -275,7 +275,7 @@ mod tests {
             &mock_validator,
         )
         .await;
-        assert!(result.is_ok());
+        assert!(result.unwrap());
 
         let fetcher_event = block_fetcher_rx
             .try_recv()
@@ -324,7 +324,7 @@ mod tests {
             &mock_validator,
         )
         .await;
-        assert!(result.is_ok());
+        assert!(!result.unwrap());
 
         assert!(
             validation_rx.try_recv().is_err(),
@@ -370,7 +370,7 @@ mod tests {
             &mock_validator,
         )
         .await;
-        assert!(result.is_ok());
+        assert!(!result.unwrap());
 
         let event = validation_rx
             .try_recv()
@@ -807,7 +807,7 @@ mod tests {
         let block_receiver = tokio::spawn(async move {
             match block_receiver_rx.recv().await {
                 Some(BlockReceiverEvent::ShareBlockReceived { result_tx, .. }) => {
-                    let _ = result_tx.send(Ok(()));
+                    let _ = result_tx.send(Ok(true));
                     true
                 }
                 _ => false,
